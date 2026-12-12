@@ -10,48 +10,47 @@ Contract
 
 Cost model
 ----------
-Every scanned record costs one ``query_ops`` unit.
+Every probe costs one ``query_ops`` unit; a key not in the store costs one
+more, because it is read once from the counters and kept for the next probe.
 """
 
 from __future__ import annotations
 
-from .ingest import bump, ID_FIELD
-
-
-def _field_of(request):
-    field = request.get("facet")
-    return field if isinstance(field, str) else ""
-
-
-def _value_of(request):
-    return request.get("key")
-
-
-def _want_of(request):
-    want = request.get("want")
-    if isinstance(want, bool) or not isinstance(want, int):
-        return 3
-    return min(max(want, 0), 8)
+from . import ingest
+from .ingest import bump
 
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the kept records and refreshing the store."""
-    field = _field_of(request)
-    value = _value_of(request)
-    want = _want_of(request)
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(field) == value:
-            total += 1
-            heads.append(record[ID_FIELD])
-    heads.sort()
+    """Answer one probe from the store, reading the counters on a miss."""
+    field = request["facet"]
+    value = request["key"]
+    want = request["want"]
+    stat = None
     if cache is not None:
-        cache.store(field, value, {"n": total, "top": heads}, meter)
-    return {"rid": request.get("rid"), "total": total, "head": heads[:want]}
+        stat = cache.lookup(field, value, meter)
+        if stat is None:
+            bump(meter, "query_ops")
+            stat = index.examine(field, value, meter)
+            cache.store(field, value, stat, meter)
+    else:
+        bump(meter, "query_ops")
+        stat = index.examine(field, value, meter)
+    heads = list(stat["top"])
+    return {"rid": request["rid"], "total": int(stat["n"]), "head": heads[:want]}
 
 
 def answer_all(index, cache, requests, meter=None):
     """Answer every probe in input order."""
     return [answer(index, cache, request, meter) for request in requests]
+
+
+def answer_batch(index, cache, requests, meter=None):
+    """Validate, refuse and answer one batch of raw probes.
+
+    Returns ``{"answers": [...], "refused": int}`` with one answer per
+    accepted probe, in input order.
+    """
+    batch = ingest.request_batch(requests, meter)
+    answers = [answer(index, cache, request, meter)
+               for request in batch["accepted"]]
+    return {"answers": answers, "refused": len(batch["rejected"])}
